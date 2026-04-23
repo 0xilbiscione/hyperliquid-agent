@@ -1,0 +1,29 @@
+{
+  "name": "hyperliquid-agent",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Autonomous AI Agent for HyperLiquid Perpetual Trading — BTC & SOL",
+  "main": "index.js",
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "start": "node index.js",
+    "dev": "DRY_RUN=true node index.js",
+    "testnet": "node index.js"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.4.0",
+    "better-sqlite3": "^12.8.0",
+    "cross-fetch": "^4.1.0",
+    "dotenv": "^17.3.1",
+    "ethers": "^6.13.0",
+    "js-sha3": "^0.9.3",
+    "jsonrepair": "^3.13.3",
+    "msgpack-lite": "^0.1.26",
+    "msgpackr": "^1.11.9",
+    "node-cron": "^3.0.3",
+    "openai": "^4.73.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

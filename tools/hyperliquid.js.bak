@@ -1,0 +1,558 @@
+/**
+ * HyperLiquid SDK Wrapper — REST API interaction layer.
+ * Handles EIP-712 signing, order placement, position queries, market data.
+ */
+import { ethers } from "ethers";
+import { config } from "../config.js";
+import { log } from "../logger.js";
+
+const INFO_URL    = process.env.HYPERLIQUID_INFO_URL  || "https://api.hyperliquid-testnet.xyz/info";
+const EXCHANGE_URL = process.env.HYPERLIQUID_EXCHANGE_URL || "https://api.hyperliquid-testnet.xyz/exchange";
+
+// EIP-712 domain for HyperLiquid
+const DOMAIN = {
+  name: "HyperliquidSignTransaction",
+  version: "1",
+  chainId: 42161,
+  verifyingContract: "0x0000000000000000000000000000000000000000",
+};
+
+// Lazy wallet init
+let _wallet = null;
+function getWallet() {
+  if (!_wallet) {
+    const pk = process.env.HYPERLIQUID_PRIVATE_KEY;
+    if (!pk) throw new Error("HYPERLIQUID_PRIVATE_KEY not set");
+    // Ensure no 0x prefix
+    const cleanKey = pk.startsWith("0x") ? pk.slice(2) : pk;
+    _wallet = new ethers.Wallet("0x" + cleanKey);
+    log("startup", `Wallet: ${_wallet.address}`);
+  }
+  return _wallet;
+}
+
+// ─── EIP-712 Signing ──────────────────────────────────────────
+
+async function signAction(action) {
+  const wallet = getWallet();
+  const nonce = Date.now();
+
+  // HyperLiquid uses different EIP-712 types depending on the action type.
+  // We determine the type name from the action structure.
+
+  let types;
+  let message;
+
+  if (action.type === "order") {
+    // Order actions use "ExchangeAction" type with nested Order structs
+    // BUT the nested struct approach fails on testnet.
+    // Instead, we flatten the order into a single-level struct.
+    types = {
+      ExchangeAction: [
+        { name: "type", type: "string" },
+        { name: "orders", type: "Order[]" },
+        { name: "grouping", type: "string" },
+      ],
+      Order: [
+        { name: "a", type: "uint32" },
+        { name: "b", type: "bool" },
+        { name: "p", type: "string" },
+        { name: "s", type: "string" },
+        { name: "r", type: "bool" },
+        { name: "t", type: "OrderType" },
+      ],
+      OrderType: [
+        { name: "limit", type: "LimitOrderType" },
+      ],
+      LimitOrderType: [
+        { name: "tif", type: "string" },
+      ],
+    };
+    message = action;
+  } else if (action.type === "cancel") {
+    types = {
+      ExchangeAction: [
+        { name: "type", type: "string" },
+        { name: "cancels", type: "Cancel[]" },
+      ],
+      Cancel: [
+        { name: "a", type: "uint32" },
+        { name: "o", type: "uint64" },
+      ],
+    };
+    message = action;
+  } else if (action.type === "updateLeverage") {
+    types = {
+      ExchangeAction: [
+        { name: "type", type: "string" },
+        { name: "coin", type: "uint32" },
+        { name: "isCross", type: "bool" },
+        { name: "leverage", type: "uint32" },
+      ],
+    };
+    message = action;
+  } else {
+    // Generic fallback
+    types = {
+      ExchangeAction: [
+        { name: "type", type: "string" },
+      ],
+    };
+    message = { type: action.type };
+  }
+
+  const signature = await wallet.signTypedData(DOMAIN, types, message);
+
+  return {
+    action,
+    nonce,
+    signature: ethers.Signature.from(signature),
+  };
+}
+
+// ─── HTTP Helpers ──────────────────────────────────────────────
+
+async function postInfo(body) {
+  const res = await fetch(INFO_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Info API error ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
+async function postExchange(body) {
+  if (process.env.DRY_RUN === "true") {
+    log("trade", `[DRY RUN] Would send to exchange: ${JSON.stringify(body).slice(0, 200)}`);
+    return { success: true, dry_run: true, message: "DRY RUN — no order sent" };
+  }
+
+  const res = await fetch(EXCHANGE_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Exchange API error ${res.status}: ${text.slice(0, 500)}`);
+  }
+  return res.json();
+}
+
+// ─── Public Market Data ────────────────────────────────────────
+
+/**
+ * Get mid prices for all coins.
+ */
+export async function getAllMids() {
+  const data = await postInfo({ type: "allMids" });
+  return data; // { "BTC": "42000.5", "SOL": "98.7", ... }
+}
+
+/**
+ * Get L2 order book snapshot for a coin.
+ */
+export async function getL2Book(coin) {
+  const data = await postInfo({ type: "l2Book", coin });
+  return data; // { coin, time, levels: [[bids], [asks]] }
+}
+
+/**
+ * Get candle (OHLCV) data for a coin and interval.
+ */
+export async function getCandles(coin, interval, startTime, endTime) {
+  const data = await postInfo({
+    type: "candleSnapshot",
+    req: { coin, interval, startTime, endTime },
+  });
+  return (data || []).map(c => ({
+    time: c.T,
+    open: parseFloat(c.o),
+    high: parseFloat(c.h),
+    low: parseFloat(c.l),
+    close: parseFloat(c.c),
+    volume: parseFloat(c.v),
+    trades: c.n,
+    interval: c.i,
+    coin: c.s,
+  }));
+}
+
+/**
+ * Get recent candles for a coin across configured timeframes.
+ */
+export async function getRecentCandles(coin, interval = "15m", count = 100) {
+  const now = Date.now();
+  const intervalMs = intervalToMs(interval);
+  const startTime = now - (count * intervalMs);
+  return getCandles(coin, interval, startTime, now);
+}
+
+function intervalToMs(interval) {
+  const map = { "1m": 60000, "3m": 180000, "5m": 300000, "15m": 900000, "30m": 1800000, "1h": 3600000, "2h": 7200000, "4h": 14400000, "8h": 28800000, "1d": 86400000 };
+  return map[interval] || 900000;
+}
+
+/**
+ * Get funding rates for all coins.
+ */
+export async function getFundingRates() {
+  const data = await postInfo({ type: "metaAndAssetCtxs" });
+  // Returns [{ universe: [...], ... }, [{ funding, ... }, ...]]
+  if (!Array.isArray(data) || data.length < 2) return {};
+  const universe = data[0].universe || [];
+  const ctxs = data[1] || [];
+  const result = {};
+  universe.forEach((u, i) => {
+    if (ctxs[i]) {
+      result[u.name] = {
+        funding: parseFloat(ctxs[i].funding || 0),
+        openInterest: parseFloat(ctxs[i].openInterest || 0),
+        markPx: parseFloat(ctxs[i].markPx || 0),
+        dayNtlVlm: parseFloat(ctxs[i].dayNtlVlm || 0),
+        prevDayPx: parseFloat(ctxs[i].prevDayPx || 0),
+      };
+    }
+  });
+  return result;
+}
+
+// ─── Account & Positions ───────────────────────────────────────
+
+/**
+ * Get account portfolio (unified account — spot + perps combined).
+ */
+export async function getAccountInfo() {
+  const wallet = getWallet();
+  const [perpsData, spotData] = await Promise.all([
+    postInfo({ type: "clearinghouseState", user: wallet.address.toLowerCase() }),
+    postInfo({ type: "spotClearinghouseState", user: wallet.address.toLowerCase() }).catch(() => null),
+  ]);
+  return parseAccountState(perpsData, spotData);
+}
+
+function parseAccountState(data, spotData = null) {
+  if (!data) return { balance: 0, positions: [], leverage: {} };
+
+  const marginSummary = data.marginSummary || {};
+  let accountValue = parseFloat(marginSummary.accountValue || 0);
+  const totalNtlPos = parseFloat(marginSummary.totalNtlPos || 0);
+  let totalRawUsd = parseFloat(marginSummary.totalRawUsd || 0);
+  const withdrawable = parseFloat(marginSummary.withdrawable || 0);
+
+  // Unified account: spot USDC is available as margin for perps
+  let spotUsdc = 0;
+  if (spotData?.balances) {
+    const usdcBal = spotData.balances.find(b => b.coin === "USDC");
+    spotUsdc = usdcBal ? parseFloat(usdcBal.total || 0) - parseFloat(usdcBal.hold || 0) : 0;
+  }
+
+  // If perps account shows $0 but spot has USDC, use spot as collateral
+  if (accountValue <= 0 && spotUsdc > 0) {
+    accountValue = spotUsdc;
+    totalRawUsd = spotUsdc;
+  }
+
+  const positions = (data.assetPositions || []).map(ap => {
+    const pos = ap.position || ap;
+    return {
+      coin: pos.coin,
+      entryPx: parseFloat(pos.entryPx || 0),
+      markPx: parseFloat(pos.markPx || pos.midPx || 0),
+      positionValue: parseFloat(pos.positionValue || pos.notionalValue || 0),
+      size: parseFloat(pos.szi || pos.size || 0),
+      leverage: parseFloat(pos.leverage?.value || pos.leverage || 0),
+      unrealizedPnl: parseFloat(pos.unrealizedPnl || 0),
+      returnOnEquity: parseFloat(pos.returnOnEquity || 0),
+      liquidationPx: parseFloat(pos.liquidationPx || pos.liquidationPx || 0),
+      maxTradeSzs: pos.maxTradeSzs || [],
+      side: pos.szi < 0 ? "short" : "long",
+    };
+  });
+
+  return {
+    walletAddress: getWallet().address,
+    accountValue,
+    totalNtlPos,
+    totalRawUsd,
+    withdrawable,
+    spotUsdc,
+    positions,
+    leverageMap: positions.reduce((m, p) => { m[p.coin] = p.leverage; return m; }, {}),
+  };
+}
+
+/**
+ * Get open orders for the wallet.
+ */
+export async function getOpenOrders() {
+  const wallet = getWallet();
+  const data = await postInfo({ type: "openOrders", user: wallet.address.toLowerCase() });
+  return (data || []).map(o => ({
+    coin: o.coin,
+    oid: o.oid,
+    side: o.side === "B" ? "buy" : "sell",
+    price: parseFloat(o.limitPx),
+    size: parseFloat(o.sz),
+    timestamp: o.timestamp,
+  }));
+}
+
+/**
+ * Get recent fills for the wallet.
+ */
+export async function getFills(limit = 20) {
+  const wallet = getWallet();
+  const data = await postInfo({ type: "userFills", user: wallet.address.toLowerCase() });
+  return (data || []).slice(-limit).map(f => ({
+    coin: f.coin,
+    side: f.side,
+    price: parseFloat(f.px),
+    size: parseFloat(f.sz),
+    fee: parseFloat(f.fee || 0),
+    time: f.time,
+    closedPnl: parseFloat(f.closedPnl || 0),
+  }));
+}
+
+// ─── Helpers ──────────────────────────────────────────────────
+
+function getAssetIndex(coin) {
+  const meta = config.coins[coin];
+  if (!meta) throw new Error(`Unknown coin: ${coin}`);
+  return meta.index;
+}
+
+// ─── Trading Actions ───────────────────────────────────────────
+
+/**
+ * Place a limit order.
+ * @param {string} coin - "BTC" or "SOL"
+ * @param {boolean} isBuy
+ * @param {string|number} price
+ * @param {string|number} size
+ * @param {object} options - { reduceOnly, leverage, tif }
+ */
+export async function placeLimitOrder(coin, isBuy, price, size, options = {}) {
+  const { reduceOnly = false, leverage, tif = "Gtc" } = options;
+
+  // Build order wire using HyperLiquid's exact format
+  const orderWire = {
+    a: getAssetIndex(coin),
+    b: isBuy,
+    p: String(price),
+    s: String(size),
+    r: reduceOnly,
+    t: { limit: { tif } },
+  };
+
+  const action = {
+    type: "order",
+    orders: [orderWire],
+    grouping: "na",
+  };
+
+  // If leverage specified, do leverage update first, then order
+  if (leverage) {
+    return placeMultiAction([
+      {
+        type: "updateLeverage",
+        coin: getAssetIndex(coin),
+        isCross: true,
+        leverage: parseInt(leverage),
+      },
+      action,
+    ]);
+  }
+
+  return placeOrder(action);
+}
+
+/**
+ * Place a market order.
+ */
+export async function placeMarketOrder(coin, isBuy, size, options = {}) {
+  const { reduceOnly, leverage } = options;
+
+  // Market orders on HyperLiquid use a limit order with aggressive price
+  const mids = await getAllMids();
+  const mid = parseFloat(mids[coin]);
+  if (!mid) throw new Error(`No mid price for ${coin}`);
+
+  // Place aggressive limit order (5% beyond current price)
+  const price = isBuy ? (mid * 1.1).toFixed(1) : (mid * 0.9).toFixed(1);
+
+  return placeLimitOrder(coin, isBuy, price, size, { ...options, tif: "Ioc" });
+}
+
+/**
+ * Place a TP/SL order (trigger order).
+ */
+export async function placeTriggerOrder(coin, isBuy, size, triggerPrice, options = {}) {
+  const { reduceOnly = true, isMarket = true } = options;
+  const coinMeta = config.coins[coin];
+  if (!coinMeta) throw new Error(`Unknown coin: ${coin}`);
+
+  const action = {
+    type: "order",
+    orders: [{
+      a: coinMeta.index,
+      b: isBuy,
+      p: "0",  // Market price on trigger
+      s: String(size),
+      r: reduceOnly,
+      t: {
+        trigger: {
+          isMarket,
+          triggerPx: String(triggerPrice),
+          tpsl: options.tpsl || (isBuy ? "tp" : "sl"),
+        },
+      },
+    }],
+    grouping: "na",
+  };
+
+  return placeOrder(action);
+}
+
+/**
+ * Cancel an order by OID.
+ */
+export async function cancelOrder(coin, oid) {
+  const action = {
+    type: "cancel",
+    cancels: [{ a: getAssetIndex(coin), o: oid }],
+  };
+
+  return placeOrder(action);
+}
+
+/**
+ * Cancel all open orders for a coin (or all coins).
+ */
+export async function cancelAllOrders(coin = null) {
+  const orders = await getOpenOrders();
+  const toCancel = coin ? orders.filter(o => o.coin === coin) : orders;
+  if (toCancel.length === 0) return { success: true, cancelled: 0 };
+
+  const actions = toCancel.map(o => ({
+    type: "cancel",
+    cancels: [{ a: getAssetIndex(o.coin), o: o.oid }],
+  }));
+
+  return placeMultiAction(actions);
+}
+
+/**
+ * Update leverage for a coin.
+ */
+export async function updateLeverage(coin, leverage, isCross = true) {
+  const action = {
+    type: "updateLeverage",
+    coin: getAssetIndex(coin),
+    isCross,
+    leverage: parseInt(leverage),
+  };
+
+  return placeOrder(action);
+}
+
+/**
+ * Set leverage and place order in one atomic action.
+ */
+export async function placeOrderWithLeverage(coin, isBuy, price, size, leverage, options = {}) {
+  return placeMultiAction([
+    {
+      type: "updateLeverage",
+      coin: getAssetIndex(coin),
+      isCross: true,
+      leverage: parseInt(leverage),
+    },
+    {
+      type: "order",
+      orders: [{
+        a: getAssetIndex(coin),
+        b: isBuy,
+        p: String(price),
+        s: String(size),
+        r: options.reduceOnly || false,
+        t: { limit: { tif: options.tif || "Gtc" } },
+      }],
+      grouping: "na",
+    },
+  ]);
+}
+
+// ─── Order Execution Core ──────────────────────────────────────
+
+async function placeOrder(action) {
+  try {
+    const signed = await signAction(action);
+    const result = await postExchange(signed);
+
+    log("trade", `Order result: ${JSON.stringify(result).slice(0, 500)}`);
+
+    // HyperLiquid testnet returns different formats:
+    // Success: { status: "ok", response: { data: { statuses: [...] } } }
+    // Error: { status: "err", response: "error message" }
+    // Or: { status: "ok", response: "..." }
+    const isOk = result?.status === "ok";
+    const isErr = result?.status === "err";
+
+    if (isErr) {
+      const errMsg = typeof result.response === "string"
+        ? result.response
+        : JSON.stringify(result.response);
+      log("error", `Order rejected: ${errMsg.slice(0, 300)}`);
+      return { success: false, error: errMsg, response: result };
+    }
+
+    // Parse statuses from response
+    let statuses = [];
+    try {
+      statuses = result?.response?.data?.statuses || [];
+      if (!Array.isArray(statuses)) statuses = [];
+    } catch { /* ignore */ }
+
+    const filled = statuses.some(s => s.filled);
+    const resting = statuses.some(s => s.resting);
+
+    return {
+      success: true,
+      filled,
+      resting,
+      response: result,
+    };
+  } catch (error) {
+    log("error", `Order failed: ${error.message}`);
+    return { success: false, error: error.message };
+  }
+}
+
+async function placeMultiAction(actions) {
+  // HyperLiquid supports multi-action batches
+  // For simplicity, execute sequentially
+  const results = [];
+  for (const action of actions) {
+    const result = await placeOrder(action);
+    results.push(result);
+    if (!result.success) return { success: false, error: result.error, results };
+  }
+  return { success: true, results };
+}
+
+// ─── Wallet ────────────────────────────────────────────────────
+
+export function getWalletAddress() {
+  return getWallet().address;
+}
+
+export function getWalletBalance() {
+  return getAccountInfo().then(info => ({
+    address: info.walletAddress,
+    accountValue: info.accountValue,
+    withdrawable: info.withdrawable,
+    totalRawUsd: info.totalRawUsd,
+  }));
+}

@@ -1,0 +1,10 @@
+.env
+*.log
+node_modules/
+hyperliquid.db
+hyperliquid.db-shm
+hyperliquid.db-wal
+state.json
+lessons.json
+user-config.json
+telegram-offset.json
